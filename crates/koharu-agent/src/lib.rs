@@ -9,5 +9,5 @@ mod mcp;
 mod tools;
 
 pub use agent::{Agent, AgentConfig, Event};
-pub use mcp::McpServer;
+pub use mcp::{BoxFuture, McpExtension, McpServer};
 pub use tools::{Tools, failed, project, schema};

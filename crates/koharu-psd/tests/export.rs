@@ -142,6 +142,17 @@ fn engine_data(record: &LayerRecord) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn box_bounds(data: &str) -> [f64; 4] {
+    let after = data.split("/BoxBounds").nth(1).expect("BoxBounds");
+    let start = after.find('[').expect("[");
+    let end = after[start + 1..].find(']').expect("]");
+    let values: Vec<f64> = after[start + 1..start + 1 + end]
+        .split_whitespace()
+        .map(|token| token.parse::<f64>().expect("a float"))
+        .collect();
+    values.try_into().expect("four BoxBounds floats")
+}
+
 #[test]
 fn a_page_exports_as_layers_photoshop_can_edit() {
     let (_dir, session, page) = poster();
@@ -261,6 +272,16 @@ fn a_page_exports_as_layers_photoshop_can_edit() {
         data.contains("/ShapeType 1") && data.contains("/Justification 2"),
         "{data}"
     );
+    assert!(
+        data.contains("/AutoHyphenate false") && !data.contains("/AutoHyphenate true"),
+        "{data}"
+    );
+    let [x0, y0, width, height] = box_bounds(&data);
+    assert_eq!((x0, y0, width), (0.0, 0.0, 80.0));
+    assert!(
+        height >= 40.0 + 12.0,
+        "expected bottom safety buffer on box height, got {height}"
+    );
 
     // Two sizes make two style runs, which reach the closing paragraph mark;
     // the \r\n is one paragraph mark.
@@ -277,6 +298,10 @@ fn a_page_exports_as_layers_photoshop_can_edit() {
     let runs = data.split("/RunLengthArray").nth(2).expect("runs");
     assert!(runs.trim_start().starts_with("[ 4 6 ]"), "{runs}");
     assert!(data.contains("/ShapeType 0"));
+    assert!(
+        data.contains("/AutoHyphenate false") && !data.contains("/AutoHyphenate true"),
+        "{data}"
+    );
 
     // A panel is a folder that doesn't clip; a balloon's outline is a hidden
     // shape inside its folder.
@@ -324,4 +349,110 @@ fn a_page_exports_as_layers_photoshop_can_edit() {
         assert!(translation_record.is_visible());
         assert_eq!(words(translation_record), translation);
     }
+}
+
+#[test]
+fn white_text_over_dark_bubble_has_no_dark_halo_and_pads_box_height() {
+    if let Err(error) = Gpu::get() {
+        eprintln!("skipped without a GPU: {error}");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let mut session = Session::create(dir.path().join("dark.khr"), koharu_scene::Meta::default())
+        .expect("a project");
+    let mut scan = Vec::new();
+    image::RgbaImage::from_pixel(320, 120, image::Rgba([25, 25, 25, 255]))
+        .write_to(&mut Cursor::new(&mut scan), image::ImageFormat::Png)
+        .expect("a PNG");
+    let file = Hash::of(&scan);
+    let ops: Vec<Json> = vec![
+        json!({"op": "add_file", "bytes": scan}),
+        json!({"op": "add_page", "id": "$page", "index": 0, "background": file}),
+        json!({"op": "add_layer", "page": "$page", "index": 0, "layer": {
+            "kind": "text", "name": "DarkBubble", "content": "İŞĞÜÖÇ", "language": "tr",
+            "style": {
+                "chars": {"size": 32.0, "fill": [1.0, 1.0, 1.0, 1.0]},
+                "align": "center",
+            },
+            "frame": {"box": {"bounds": {"x": 10.0, "y": 20.0, "width": 300.0, "height": 60.0}}},
+        }}),
+    ];
+    let change = session
+        .apply(Edit {
+            label: "dark bubble".into(),
+            ops: ops
+                .into_iter()
+                .map(|op| serde_json::from_value::<Op>(op).expect("a valid op"))
+                .collect(),
+        })
+        .expect("an edit");
+    let page = change.pages.added[0];
+    let renderer = Renderer::new();
+    let frame = renderer.render(&session, page).expect("render");
+    let composite = frame.rasterize().expect("rasterize").image;
+
+    let mut bright_pixels = 0usize;
+    let mut edge_pixels = 0usize;
+    for pixel in composite.pixels() {
+        let [r, g, b, _] = pixel.0;
+        let min_channel = r.min(g).min(b);
+        let max_channel = r.max(g).max(b);
+        if [r, g, b] != [25, 25, 25] {
+            assert!(
+                min_channel >= 25,
+                "dark halo pixel detected over RGB(25,25,25): rgb=({r},{g},{b})"
+            );
+            if max_channel < 250 {
+                edge_pixels += 1;
+            }
+        }
+        if min_channel >= 200 {
+            bright_pixels += 1;
+        }
+    }
+    assert!(bright_pixels > 0, "expected white text pixels to render");
+    assert!(
+        edge_pixels > 0,
+        "expected anti-aliased edge pixels to verify against dark halos"
+    );
+
+    let psd_bytes = export(&session, &renderer, page, &labels()).expect("a PSD");
+    let psd = PsdFile::from_bytes(&psd_bytes).expect("PSD reads back");
+    let names: Vec<String> = psd.layers().iter().map(LayerRecord::name).collect();
+    assert_eq!(names, ["Background", "DarkBubble"]);
+    assert!(psd.layers()[0].is_visible());
+
+    let text_layer = record(&psd, "DarkBubble");
+    let data = engine_data(text_layer);
+    assert!(
+        data.contains("/AutoHyphenate false") && !data.contains("/AutoHyphenate true"),
+        "{data}"
+    );
+    let [x0, y0, width, height] = box_bounds(&data);
+    assert_eq!((x0, y0, width), (0.0, 0.0, 300.0));
+    assert!(
+        (height - 84.0).abs() < 1e-3,
+        "expected 60.0 + (32.0 * 0.75).max(12.0) = 84.0, got {height}"
+    );
+
+    // PSD text layer stores straight-alpha RGB; semi-transparent anti-aliased
+    // pixels of white glyphs must stay un-premultiplied (no dark fringe).
+    let r = text_layer.decode_channel(0, 8, Version::Psd).expect("R");
+    let g = text_layer.decode_channel(1, 8, Version::Psd).expect("G");
+    let b = text_layer.decode_channel(2, 8, Version::Psd).expect("B");
+    let a = text_layer.decode_channel(-1, 8, Version::Psd).expect("A");
+    let mut psd_edge_pixels = 0usize;
+    for (((&r, &g), &b), &a) in r.iter().zip(&g).zip(&b).zip(&a) {
+        if a > 0 && a < 255 {
+            psd_edge_pixels += 1;
+            assert!(
+                r.min(g).min(b) >= 25,
+                "premultiplied dark fringe in PSD white text layer: rgba=({r},{g},{b},{a})"
+            );
+        }
+    }
+    assert!(
+        psd_edge_pixels > 0,
+        "expected anti-aliased edge pixels in PSD white text layer"
+    );
 }

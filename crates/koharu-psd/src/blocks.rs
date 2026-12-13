@@ -250,10 +250,19 @@ pub(crate) fn type_layer(
             };
             (Shape::Point, anchor.to_vec2())
         }
-        TextFrame::Box { .. } | TextFrame::Path { .. } => (
-            Shape::Box(frame.width(), frame.height()),
-            frame.origin().to_vec2(),
-        ),
+        TextFrame::Box { .. } | TextFrame::Path { .. } => {
+            // Extra bottom buffer absorbs Photoshop/Photopea metric differences
+            // so the last line isn't clipped inside the editable text box.
+            let primary_font_size = text
+                .runs
+                .first()
+                .map_or(24.0, |run| f64::from(run.size));
+            let pad_bottom = (primary_font_size * 0.75).max(12.0);
+            (
+                Shape::Box(frame.width(), frame.height() + pad_bottom),
+                frame.origin().to_vec2(),
+            )
+        }
     };
 
     // Photoshop ends every paragraph with \r. A \r\n pair, one break to the

@@ -151,7 +151,14 @@ impl App {
         tauri::async_runtime::spawn(async move {
             // The `serve` example's port, fixed so a client's configuration
             // stays valid from one launch to the next.
-            match McpServer::start(7878, agent::toolset()).await {
+            let remilia =
+                koharu_remilia_mcp::RemiliaMcpExtension::new_with_pipeline(app.pipeline.clone())
+                    .map(|ext| Arc::new(ext) as Arc<dyn koharu_agent::McpExtension>)
+                    .inspect_err(|error| {
+                        tracing::warn!("couldn't initialize Remilia MCP extension: {error:#}");
+                    })
+                    .ok();
+            match McpServer::start_with_extension(7878, agent::toolset(), remilia).await {
                 Ok(server) => {
                     let server = app.mcp.get_or_init(|| server);
                     let project = app.project.lock();

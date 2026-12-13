@@ -5645,6 +5645,7 @@ dependencies = [
  "koharu-llm",
  "koharu-pipeline",
  "koharu-psd",
+ "koharu-remilia-mcp",
  "koharu-renderer",
  "koharu-runtime",
  "koharu-scene",
@@ -5894,6 +5895,44 @@ dependencies = [
  "specta",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "koharu-remilia-mcp"
+version = "0.119.1"
+dependencies = [
+ "alphanumeric-sort",
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "craft-psd",
+ "dirs 7.0.0",
+ "fs-err",
+ "image",
+ "imageproc",
+ "keyring",
+ "koharu-agent",
+ "koharu-pipeline",
+ "koharu-psd",
+ "koharu-renderer",
+ "koharu-scene",
+ "kurbo",
+ "parking_lot 0.13.0",
+ "rayon",
+ "reqwest",
+ "rmcp",
+ "rusqlite",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

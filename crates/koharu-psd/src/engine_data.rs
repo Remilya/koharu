@@ -241,7 +241,7 @@ fn paragraph(spec: &Type) -> Value {
         ("EndIndent", Real(0.0)),
         ("SpaceBefore", Real(0.0)),
         ("SpaceAfter", Real(0.0)),
-        ("AutoHyphenate", Bool(true)),
+        ("AutoHyphenate", Bool(false)),
         ("HyphenatedWordSize", Int(6)),
         ("PreHyphen", Int(2)),
         ("PostHyphen", Int(2)),

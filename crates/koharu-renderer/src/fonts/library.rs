@@ -139,6 +139,83 @@ impl Library {
                 fonts.push(font);
             }
         }
+        if !fonts.is_empty() && !fonts[0].covers(request.text) {
+            let primary_family = fonts[0].family_name.clone();
+            if let Some(covering) = fonts.iter().position(|font| {
+                font.family_name.eq_ignore_ascii_case(&primary_family) && font.covers(request.text)
+            }) {
+                let font = fonts.remove(covering);
+                fonts.insert(0, font);
+            } else if let Some(family) = self.collection.family_by_name(&primary_family) {
+                let want_italic = request.attributes.style != FontStyle::Normal;
+                let want_weight = request.attributes.weight.value();
+                let mut siblings: Vec<usize> = (0..family.fonts().len()).collect();
+                siblings.sort_by(|&left, &right| {
+                    let key = |index: usize| {
+                        let face = &family.fonts()[index];
+                        let style_rank = if face.style() == request.attributes.style {
+                            0u8
+                        } else if (face.style() != FontStyle::Normal) == want_italic {
+                            1
+                        } else {
+                            2
+                        };
+                        let weight_distance = match weights(face) {
+                            Some(range) if want_weight < f32::from(*range.start()) => {
+                                f32::from(*range.start()) - want_weight
+                            }
+                            Some(range) if want_weight > f32::from(*range.end()) => {
+                                want_weight - f32::from(*range.end())
+                            }
+                            Some(_) => 0.0,
+                            None => (face.weight().value() - want_weight).abs(),
+                        };
+                        (style_rank, weight_distance)
+                    };
+                    let (left_style, left_weight) = key(left);
+                    let (right_style, right_weight) = key(right);
+                    left_style
+                        .cmp(&right_style)
+                        .then_with(|| left_weight.total_cmp(&right_weight))
+                        .then_with(|| left.cmp(&right))
+                });
+                for face_index in siblings {
+                    let face = &family.fonts()[face_index];
+                    let Some(blob) = face.load(Some(&mut self.sources)) else {
+                        continue;
+                    };
+                    if fonts.iter().any(|existing| {
+                        existing.family_name.eq_ignore_ascii_case(&primary_family)
+                            && existing.data.data.id() == blob.id()
+                            && existing.data.index == face.index()
+                    }) {
+                        continue;
+                    }
+                    let found = QueryFont {
+                        family: (family.id(), face_index),
+                        blob,
+                        index: face.index(),
+                        synthesis: face.synthesis(
+                            request.attributes.width,
+                            request.attributes.style,
+                            request.attributes.weight,
+                        ),
+                        charmap_index: face.charmap_index(),
+                        unicode_range: face.unicode_range().cloned(),
+                    };
+                    if let Ok(font) = self.font(found, request.attributes.weight)
+                        && font.covers(request.text)
+                    {
+                        fonts.retain(|existing| {
+                            !(existing.data.data.id() == font.data.data.id()
+                                && existing.data.index == font.data.index)
+                        });
+                        fonts.insert(0, font);
+                        break;
+                    }
+                }
+            }
+        }
         if fonts.is_empty() && !request.families.is_empty() {
             fonts = self.chain(Request {
                 families: &[],
@@ -329,5 +406,216 @@ mod tests {
         let mut library = Library::new();
         covers_simplified(&mut library, "ja");
         assert_eq!(covers_simplified(&mut library, "zh"), fresh);
+    }
+
+    /// Minimal valid TrueType font covering `chars`, with the given PostScript
+    /// name, weight class, and italic flag.
+    fn minimal_ttf(ps_name: &str, chars: &str) -> Vec<u8> {
+        let mut codepoints: Vec<u16> = chars.chars().map(|c| c as u16).collect();
+        codepoints.sort_unstable();
+        codepoints.dedup();
+        codepoints.push(0xFFFF);
+
+        // cmap format 4 with one 1-char segment per codepoint, all mapping to glyph 1.
+        let seg_count = codepoints.len() as u16;
+        let seg_count_x2 = seg_count * 2;
+        let entry_selector = (seg_count as u32).ilog2() as u16;
+        let search_range = 2 * (1u16 << entry_selector);
+        let range_shift = seg_count_x2 - search_range;
+        let mut format4 = Vec::new();
+        let subtable_len = 16 + seg_count as u16 * 8;
+        for word in [
+            4u16,
+            subtable_len,
+            0,
+            seg_count_x2,
+            search_range,
+            entry_selector,
+            range_shift,
+        ] {
+            format4.extend_from_slice(&word.to_be_bytes());
+        }
+        for &cp in &codepoints {
+            format4.extend_from_slice(&cp.to_be_bytes());
+        }
+        format4.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+        for &cp in &codepoints {
+            format4.extend_from_slice(&cp.to_be_bytes());
+        }
+        for &cp in &codepoints {
+            let delta = if cp == 0xFFFF {
+                1u16
+            } else {
+                1u16.wrapping_sub(cp)
+            };
+            format4.extend_from_slice(&delta.to_be_bytes());
+        }
+        for _ in &codepoints {
+            format4.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset
+        }
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+        cmap.extend_from_slice(&format4);
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascent
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descent
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes()); // numberOfHMetrics
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes()); // numGlyphs
+
+        let mut hmtx = vec![0u8; 6];
+        hmtx[0..2].copy_from_slice(&500u16.to_be_bytes()); // advanceWidth
+
+        let loca = vec![0u8; 6]; // short format, 2 glyphs + 1
+        let glyf = vec![0u8; 4];
+
+        let ps_utf16: Vec<u8> = ps_name
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes()); // format
+        name.extend_from_slice(&1u16.to_be_bytes()); // count
+        name.extend_from_slice(&18u16.to_be_bytes()); // stringOffset (6 + 12)
+        for word in [3u16, 1, 0x0409, 6, ps_utf16.len() as u16, 0] {
+            name.extend_from_slice(&word.to_be_bytes());
+        }
+        name.extend_from_slice(&ps_utf16);
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", name),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+
+        let num_tables = tables.len() as u16;
+        let entry_selector = (num_tables as u32).ilog2() as u16;
+        let search_range = 16 * (1u16 << entry_selector);
+        let range_shift = num_tables * 16 - search_range;
+        let mut sfnt = Vec::new();
+        sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        for word in [num_tables, search_range, entry_selector, range_shift] {
+            sfnt.extend_from_slice(&word.to_be_bytes());
+        }
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(tag);
+            sfnt.extend_from_slice(&0u32.to_be_bytes()); // checksum
+            sfnt.extend_from_slice(&(offset as u32).to_be_bytes());
+            sfnt.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in tables {
+            sfnt.extend_from_slice(&data);
+            while !sfnt.len().is_multiple_of(4) {
+                sfnt.push(0);
+            }
+        }
+        sfnt
+    }
+
+    #[test]
+    fn turkish_glyphs_promote_covering_sibling_face() {
+        let mut library = Library::new();
+        let family = "RemiliaTurkishTest";
+        let ascii = " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        let turkish = format!("{ascii}İıĞğŞşÜüÖöÇç");
+        let register_face = |library: &mut Library, ps_name: &str, chars: &str, weight: f32, style: FontStyle| {
+            let registered = library.collection.register_fonts(
+                Blob::from(minimal_ttf(ps_name, chars)),
+                Some(FontInfoOverride {
+                    family_name: Some(family),
+                    weight: Some(FontWeight::new(weight)),
+                    style: Some(style),
+                    ..FontInfoOverride::default()
+                }),
+            );
+            assert!(!registered.is_empty(), "failed to register {ps_name}");
+        };
+        register_face(&mut library, "RemiliaTurkish-Regular", ascii, 400.0, FontStyle::Normal);
+        register_face(&mut library, "RemiliaTurkish-Bold", ascii, 700.0, FontStyle::Normal);
+        register_face(&mut library, "RemiliaTurkish-BoldItalic", ascii, 700.0, FontStyle::Italic);
+        register_face(&mut library, "RemiliaTurkish-Italic", &turkish, 400.0, FontStyle::Italic);
+        register_face(&mut library, "RemiliaTurkish-SemiBold", &turkish, 600.0, FontStyle::Normal);
+        register_face(&mut library, "RemiliaTurkish-Black", &turkish, 900.0, FontStyle::Normal);
+
+        let families = [family.to_owned()];
+        // Regular stays primary when ASCII text is already covered.
+        let ascii_chain = library
+            .chain(Request {
+                families: &families,
+                symbols: &[],
+                attributes: Attributes::default(),
+                text: "Hello",
+                language: Language::parse("tr").ok(),
+            })
+            .expect("ASCII chain");
+        assert_eq!(ascii_chain[0].post_script_name, "RemiliaTurkish-Regular");
+
+        // Missing Turkish glyphs promote the matching-style, closest-weight sibling (SemiBold 600).
+        let turkish_text = "İşte Ğ Ş Ü Ö Ç";
+        let regular_tr = library
+            .chain(Request {
+                families: &families,
+                symbols: &[],
+                attributes: Attributes::default(),
+                text: turkish_text,
+                language: Language::parse("tr").ok(),
+            })
+            .expect("Turkish regular chain");
+        assert_eq!(regular_tr[0].post_script_name, "RemiliaTurkish-SemiBold");
+        assert!(regular_tr[0].covers(turkish_text));
+
+        // Weight 760 matches Bold (700, missing Turkish), then promotes closer Black (900) over SemiBold (600).
+        let heavy_tr = library
+            .chain(Request {
+                families: &families,
+                symbols: &[],
+                attributes: Attributes {
+                    weight: FontWeight::new(760.0),
+                    ..Attributes::default()
+                },
+                text: turkish_text,
+                language: Language::parse("tr").ok(),
+            })
+            .expect("Turkish heavy chain");
+        assert_eq!(heavy_tr[0].post_script_name, "RemiliaTurkish-Black");
+        assert!(heavy_tr[0].covers(turkish_text));
+
+        // Weight 700 Italic matches BoldItalic (missing Turkish), then promotes Italic (400) over upright faces.
+        let italic_tr = library
+            .chain(Request {
+                families: &families,
+                symbols: &[],
+                attributes: Attributes {
+                    weight: FontWeight::new(700.0),
+                    style: FontStyle::Italic,
+                    ..Attributes::default()
+                },
+                text: turkish_text,
+                language: Language::parse("tr").ok(),
+            })
+            .expect("Turkish italic chain");
+        assert_eq!(italic_tr[0].post_script_name, "RemiliaTurkish-Italic");
+        assert!(italic_tr[0].covers(turkish_text));
     }
 }

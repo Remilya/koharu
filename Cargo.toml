@@ -32,6 +32,7 @@ koharu-canvas = { path = "crates/koharu-canvas" }
 koharu-desktop = { path = "crates/koharu-desktop" }
 koharu-pipeline = { path = "crates/koharu-pipeline" }
 koharu-psd = { path = "crates/koharu-psd" }
+koharu-remilia-mcp = { path = "crates/koharu-remilia-mcp" }
 koharu-renderer = { path = "crates/koharu-renderer" }
 koharu-runtime = { path = "crates/koharu-runtime" }
 koharu-scene = { path = "crates/koharu-scene" }
@@ -134,7 +135,7 @@ rig-agent = { version = "=0.47.2", default-features = false }
 rig-core = { version = "=0.47.2", default-features = false }
 rig-memory = { version = "=0.47.2", default-features = false }
 rig-reqwest = { version = "=0.47.2", default-features = false }
-rmcp = { version = "3.10.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "3.10.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 safetensors = "0.8.0"
 sanitize-filename = "0.6.0"

@@ -96,15 +96,21 @@ impl Styled {
             vertical: text.direction == Direction::Vertical,
             align: text.style.align.unwrap_or_default(),
             line_height: text.style.line_height.unwrap_or(1.2) as f32,
-            // By the language's two-letter code.
-            hyphenation: text
-                .language
-                .language
-                .as_str()
-                .as_bytes()
-                .try_into()
-                .ok()
-                .and_then(Lang::from_iso),
+            // Horizontal Turkish lettering keeps words whole; other languages
+            // hyphenate by their two-letter ISO code.
+            hyphenation: if text.direction != Direction::Vertical
+                && text.language.language.as_str() == "tr"
+            {
+                None
+            } else {
+                text.language
+                    .language
+                    .as_str()
+                    .as_bytes()
+                    .try_into()
+                    .ok()
+                    .and_then(Lang::from_iso)
+            },
             chinese: text.language.language.as_str() == "zh",
             vietnamese: text.language.language.as_str() == "vi",
             frame: text.frame.clone(),
@@ -125,5 +131,36 @@ impl Styled {
             .iter()
             .position(|span| span.range.contains(&offset))
             .unwrap_or(self.spans.len().saturating_sub(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use koharu_scene::{LanguageIdentifier, RichText};
+
+    use super::*;
+
+    fn styled_for(language: &str, direction: Direction) -> Styled {
+        let text = Text {
+            content: RichText::from("Merhaba"),
+            direction,
+            language: language.parse::<LanguageIdentifier>().expect("a BCP 47 tag"),
+            ..Text::default()
+        };
+        Styled::new(&text, |_, _| Ok(Vec::new())).expect("styled text")
+    }
+
+    #[test]
+    fn horizontal_turkish_disables_hyphenation_while_other_languages_keep_it() {
+        assert_eq!(styled_for("tr", Direction::Horizontal).hyphenation, None);
+        assert_eq!(styled_for("tr-TR", Direction::Horizontal).hyphenation, None);
+        assert_eq!(
+            styled_for("tr", Direction::Vertical).hyphenation,
+            Some(Lang::Turkish)
+        );
+        assert_eq!(
+            styled_for("en", Direction::Horizontal).hyphenation,
+            Some(Lang::English)
+        );
     }
 }
